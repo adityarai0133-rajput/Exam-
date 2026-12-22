@@ -78,18 +78,27 @@ jobs:
             sleep 10
           done
 
-      - name: Locate Sketch Entrypoint
+      - name: Prepare Sketch Folder (Case-Safe)
         id: sketch
         run: |
+          FOUND=""
           if [ -f "Kyxgo_Offline_Chat.ino" ]; then
-            echo "target=Kyxgo_Offline_Chat.ino" >> "$GITHUB_OUTPUT"
+            FOUND="Kyxgo_Offline_Chat.ino"
           elif [ -f "Kyxgo_Offline_Chat/Kyxgo_Offline_Chat.ino" ]; then
-            echo "target=Kyxgo_Offline_Chat/Kyxgo_Offline_Chat.ino" >> "$GITHUB_OUTPUT"
+            FOUND="Kyxgo_Offline_Chat/Kyxgo_Offline_Chat.ino"
           else
-            FOUND=$(find . -maxdepth 3 -name "*.ino" | head -n 1)
-            echo "Using found sketch: $FOUND"
-            echo "target=$FOUND" >> "$GITHUB_OUTPUT"
+            FOUND=$(find . -maxdepth 4 -iname "*kyxgo*.ino" -o -iname "*.ino" | head -n 1)
           fi
+
+          if [ -z "$FOUND" ]; then
+            echo "No .ino file found in repo!"
+            exit 1
+          fi
+
+          echo "Found sketch: $FOUND"
+          mkdir -p Kyxgo_Offline_Chat
+          cp "$FOUND" Kyxgo_Offline_Chat/Kyxgo_Offline_Chat.ino
+          echo "target=Kyxgo_Offline_Chat/Kyxgo_Offline_Chat.ino" >> "$GITHUB_OUTPUT"
 
       - name: Compile Bootloader, Partitions & App
         run: |
