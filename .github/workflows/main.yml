@@ -1,0 +1,134 @@
+name: Build Kyxgo ESP32-S3 Firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+concurrency:
+  group: esp32s3-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python & esptool
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install esptool with retries
+        run: |
+          for i in 1 2 3; do
+            pip install --no-cache-dir esptool && break
+            echo "Retry pip install ($i)..."
+            sleep 5
+          done
+
+      - name: Cache Arduino CLI & Core/Libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+            ~/bin
+          key: esp32s3-v4-cache-${{ runner.os }}
+
+      - name: Install Arduino CLI
+        run: |
+          mkdir -p "$HOME/bin"
+          if [ ! -x "$HOME/bin/arduino-cli" ]; then
+            curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 --max-time 300 \
+              https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR="$HOME/bin" sh
+          fi
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/arduino-cli" version
+
+      - name: Configure & Install ESP32 Core (with retries)
+        run: |
+          CLI="$HOME/bin/arduino-cli"
+          "$CLI" config init --overwrite || true
+          "$CLI" config set network.connection_timeout 900s
+          "$CLI" config set board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+
+          for i in 1 2 3; do
+            "$CLI" core update-index && break
+            echo "Retry core update-index ($i)..."
+            sleep 10
+          done
+
+          for i in 1 2 3; do
+            "$CLI" core install esp32:esp32 && break
+            echo "Retry core install ($i)..."
+            sleep 15
+          done
+
+      - name: Install Display Libraries
+        run: |
+          CLI="$HOME/bin/arduino-cli"
+          for i in 1 2 3; do
+            "$CLI" lib install "Adafruit GFX Library" "Adafruit ST7735 and ST7789 Library" && break
+            echo "Retry lib install ($i)..."
+            sleep 10
+          done
+
+      - name: Locate Sketch Entrypoint
+        id: sketch
+        run: |
+          if [ -f "Kyxgo_Offline_Chat.ino" ]; then
+            echo "target=Kyxgo_Offline_Chat.ino" >> "$GITHUB_OUTPUT"
+          elif [ -f "Kyxgo_Offline_Chat/Kyxgo_Offline_Chat.ino" ]; then
+            echo "target=Kyxgo_Offline_Chat/Kyxgo_Offline_Chat.ino" >> "$GITHUB_OUTPUT"
+          else
+            FOUND=$(find . -maxdepth 3 -name "*.ino" | head -n 1)
+            echo "Using found sketch: $FOUND"
+            echo "target=$FOUND" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compile Bootloader, Partitions & App
+        run: |
+          CLI="$HOME/bin/arduino-cli"
+          mkdir -p build_out merged_out
+          "$CLI" compile \
+            --fqbn esp32:esp32:esp32s3:FlashSize=16M,CDCOnBoot=cdc \
+            --export-binaries \
+            --output-dir build_out \
+            "${{ steps.sketch.outputs.target }}"
+          ls -lh build_out
+
+      - name: Merge Bootloader + Partitions + App into 0x0 Binary
+        run: |
+          BOOT_BIN=$(ls build_out/*.bootloader.bin | head -n 1)
+          PART_BIN=$(ls build_out/*.partitions.bin | head -n 1)
+          APP_BIN=$(ls build_out/*.ino.bin | head -n 1)
+
+          echo "Bootloader: $BOOT_BIN"
+          echo "Partitions: $PART_BIN"
+          echo "App:        $APP_BIN"
+
+          python3 -m esptool --chip esp32s3 merge_bin \
+            -o merged_out/kyxgo-offline-chat-16m-merged.bin \
+            --flash_mode dio \
+            --flash_size 16MB \
+            0x0 "$BOOT_BIN" \
+            0x8000 "$PART_BIN" \
+            0x10000 "$APP_BIN"
+          ls -lh merged_out
+
+      - name: Upload Firmware Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kyxgo-esp32s3-ready-firmware
+          path: |
+            build_out/*.bootloader.bin
+            build_out/*.partitions.bin
+            build_out/*.ino.bin
+            merged_out/kyxgo-offline-chat-16m-merged.bin
+          if-no-files-found: error
+          
