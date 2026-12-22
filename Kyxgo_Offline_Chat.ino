@@ -7,7 +7,16 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7735.h>
 #include "esp_camera.h"
-#include <driver/i2s.h>
+
+#if __has_include(<driver/i2s_std.h>)
+  #include <driver/i2s_std.h>
+  #define USE_I2S_STD 1
+#elif __has_include(<driver/i2s.h>)
+  #include <driver/i2s.h>
+  #define USE_I2S_STD 0
+#else
+  #define USE_I2S_NONE 1
+#endif
 
 const char* AP_SSID = "Kyxgo-Offline-Chat";
 const char* AP_PASS = "12345678";
@@ -51,6 +60,10 @@ Adafruit_ST7735 tft(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
 bool tftReady = false;
 bool cameraReady = false;
 bool micReady = false;
+
+#if defined(USE_I2S_STD)
+static i2s_chan_handle_t rx_chan = NULL;
+#endif
 
 DNSServer dnsServer;
 WebServer server(80);
@@ -163,6 +176,33 @@ void setHwMode(const String& m) {
 }
 
 void initMicSafe() {
+#if defined(USE_I2S_STD)
+  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+  if (i2s_new_channel(&chan_cfg, NULL, &rx_chan) != ESP_OK) {
+    micReady = false;
+    return;
+  }
+  i2s_std_config_t std_cfg = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED,
+      .bclk = (gpio_num_t)I2S_MIC_SCK,
+      .ws = (gpio_num_t)I2S_MIC_WS,
+      .dout = I2S_GPIO_UNUSED,
+      .din = (gpio_num_t)I2S_MIC_SD,
+      .invert_flags = { .mclk_inv = false, .bclk_inv = false, .ws_inv = false },
+    },
+  };
+  if (i2s_channel_init_std_mode(rx_chan, &std_cfg) == ESP_OK &&
+      i2s_channel_enable(rx_chan) == ESP_OK) {
+    micReady = true;
+  } else {
+    micReady = false;
+  }
+#elif defined(USE_I2S_NONE)
+  micReady = false;
+#else
   i2s_config_t i2s_config = {
     .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
     .sample_rate = 16000, .bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT,
@@ -178,6 +218,7 @@ void initMicSafe() {
       i2s_set_pin(I2S_PORT, &pin_config) == ESP_OK) {
     micReady = true;
   }
+#endif
 }
 
 int findUser(const String& id) {
@@ -411,7 +452,11 @@ void handleMic() {
   if (!micReady) { server.send(503, "text/plain", "MIC_OFF"); return; }
   static int16_t sampleBuf[1024];
   size_t bytesRead = 0;
+#if defined(USE_I2S_STD)
+  i2s_channel_read(rx_chan, sampleBuf, sizeof(sampleBuf), &bytesRead, 30);
+#else
   i2s_read(I2S_PORT, sampleBuf, sizeof(sampleBuf), &bytesRead, 30 / portTICK_PERIOD_MS);
+#endif
   server.sendHeader("Cache-Control", "no-store");
   server.send_P(200, "application/octet-stream", (const char*)sampleBuf, bytesRead);
 }
